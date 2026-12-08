@@ -106,11 +106,24 @@ def retrieve_memories(
         where = {"user_id" : user_id},
         include = ["documents","metadatas","distances"],
     )
-
-
     
-    
-    raise NotImplementedError("TODO 1: Implement retrieve_memories")
+    docs = res.get("documents",[[]])[0]
+    metas = res.get("metadatas",[[]])[0]
+    dists = res.get("distances",[[]])[0]
+
+    kept_lines = []
+    for doc, meta, dist in zip(docs, metas, dists):
+        if dist <= threshold:
+            category = (meta or {}).get("category","general")
+            kept_lines.append(f"-[{category}] {doc} (dist={dist:.3f})")
+
+    print("[Memory Read] User = {user_id} | {len(kept_lines)}/{len(docs)} memories passed threshold {threshold}.")
+
+    if not kept_lines:
+        return ""
+
+    body = "\n".join(kept_lines)
+    return f'\n\n<user_memory user_id="{user_id}">\n{body}\n</user_memory>'
 
 
 def forget(user_id: str, query: str, collection=None) -> str:
