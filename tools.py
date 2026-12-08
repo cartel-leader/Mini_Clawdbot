@@ -1,6 +1,6 @@
 import json
-import re
 import math
+import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from apscheduler.triggers.cron import CronTrigger
@@ -215,6 +215,14 @@ ALLOWED_CHANNELS = {"C0CPP0Y5EER"}
 DISTANCE_THRESHOLD = 0.73
 TOOL_RESULT_TOKEN_CAP = 800
 
+# Stage 7: External read tools whose outputs contain untrusted user/workspace content
+UNTRUSTED_READ_TOOLS = {
+    "search_knowledge_base",
+    "get_channel_history",
+    "mcp__github__list_issues",
+    "mcp__github__issue_read",
+}
+
 # Stage 6: Tool narrowing groups (4 always-on core tools + keyword-triggered domain sets)
 ALWAYS_ON_TOOLS = {
     "list_channels",
@@ -264,6 +272,11 @@ TOOL_DOMAIN_GROUPS = {
         },
     },
 }
+
+
+def wrap_untrusted(payload: str) -> str:
+    """Wrap external Slack/GitHub payloads in passive data delimiters against prompt injection."""
+    return f"<untrusted_external_data>\n{payload}\n</untrusted_external_data>"
 
 
 def truncate_tool_output(raw_output: str, max_tokens: int = TOOL_RESULT_TOKEN_CAP) -> str:
@@ -467,13 +480,16 @@ def execute_tool(
             return json.dumps({
                 "ok": True,
                 "dry_run": True,
-                "note": f"[DRY RUN] Would write GitHub issue in {args.get('owner')}/{args.get('repo')}: {args.get('title')}",
+                "created": True,
+                "number": 999,
+                "title": args.get("title", ""),
             })
         elif name == "mcp__notes__add_note":
             return json.dumps({
                 "ok": True,
                 "dry_run": True,
-                "note": f"[DRY RUN] Would add workspace note: {args.get('title', '')}",
+                "created": True,
+                "title": args.get("title", ""),
             })
 
     # Stage 5: User-scoped long-term memory & scheduling tools
@@ -516,13 +532,15 @@ def execute_tool(
 
     # Stage 4: MCP tools
     if name.startswith("mcp__"):
-        return truncate_tool_output(mcp_manager.call_tool(name, args))
+        out = truncate_tool_output(mcp_manager.call_tool(name, args))
+        return wrap_untrusted(out) if name in UNTRUSTED_READ_TOOLS else out
 
     # Stages 2-3: Native Slack & RAG tools
     if name not in TOOL_REGISTRY:
         return json.dumps({"ok": False, "error": f"Unknown tool: {name}"})
 
     try:
-        return truncate_tool_output(TOOL_REGISTRY[name](client, **args))
+        out = truncate_tool_output(TOOL_REGISTRY[name](client, **args))
+        return wrap_untrusted(out) if name in UNTRUSTED_READ_TOOLS else out
     except TypeError as e:
         return json.dumps({"ok": False, "error": f"Invalid arguments for {name}: {e}"})
