@@ -3,6 +3,13 @@ from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 from indexer import collection
 from mcp_manager import mcp_manager
+from memory import remember, forget
+from scheduler import (
+    set_reminder,
+    schedule_recurring_message,
+    list_reminders,
+    cancel_reminder,
+)
 
 TOOLS_SCHEMA = [
     {
@@ -79,6 +86,119 @@ TOOLS_SCHEMA = [
                     "query": {"type": "string", "description": "The search query"},
                 },
                 "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remember",
+            "description": "Explicitly save a durable user preference, default repository, or standing commitment to long-term memory.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "fact": {
+                        "type": "string",
+                        "description": "Concise self-contained fact to remember.",
+                    },
+                    "category": {
+                        "type": "string",
+                        "enum": ["preference", "decision", "commitment"],
+                    },
+                },
+                "required": ["fact"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "forget",
+            "description": "Delete stored long-term memories matching a topic or keyword for the current user.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Topic, fact, or keyword to forget.",
+                    }
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_reminder",
+            "description": "Schedule a one-time Slack reminder at a specific ISO-8601 timestamp in the user's local timezone.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "run_at_iso": {
+                        "type": "string",
+                        "description": "Target local datetime in ISO-8601 format (YYYY-MM-DDTHH:MM:SS).",
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Reminder text to post.",
+                    },
+                    "channel_id": {
+                        "type": "string",
+                        "description": "Optional Slack channel ID; defaults to current channel.",
+                    },
+                },
+                "required": ["run_at_iso", "message"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "schedule_recurring_message",
+            "description": "Schedule a recurring Slack message using a 5-field cron expression (minute hour day month weekday) in the user's timezone.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cron_expr": {
+                        "type": "string",
+                        "description": "5-field cron expression, e.g. '0 9 * * *' for 9:00 AM daily.",
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Message text to post on each run.",
+                    },
+                    "channel_id": {
+                        "type": "string",
+                        "description": "Optional Slack channel ID; defaults to current channel.",
+                    },
+                },
+                "required": ["cron_expr", "message"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_reminders",
+            "description": "List all active one-time reminders and recurring scheduled jobs for the current user.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_reminder",
+            "description": "Cancel an active reminder or recurring scheduled job by its job ID.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "The reminder/job ID (e.g., rem_a1b2c3d4 or cron_a1b2c3d4).",
+                    }
+                },
+                "required": ["job_id"],
             },
         },
     },
@@ -181,20 +301,59 @@ TOOL_REGISTRY = {
 }
 
 
-def execute_tool(client: WebClient, name: str, raw_args: str) -> str:
-    
-
+def execute_tool(
+    client: WebClient,
+    name: str,
+    raw_args: str,
+    user_id: str = "default_user",
+    channel_id: str = "",
+) -> str:
     try:
         args = json.loads(raw_args) if raw_args else {}
     except json.JSONDecodeError as e:
         return json.dumps({"ok": False, "error": f"Malformed JSON arguments: {e}"})
-    
+
+    # Stage 5: User-scoped long-term memory & scheduling tools
+    try:
+        if name == "remember":
+            return remember(
+                user_id=user_id,
+                fact=args.get("fact", ""),
+                category=args.get("category", "preference"),
+            )
+        elif name == "forget":
+            return forget(user_id=user_id, query=args.get("query", ""))
+        elif name == "set_reminder":
+            target_ch = args.get("channel_id") or channel_id
+            return set_reminder(
+                user_id=user_id,
+                channel_id=target_ch,
+                run_at_iso=args.get("run_at_iso", ""),
+                message=args.get("message", ""),
+            )
+        elif name == "schedule_recurring_message":
+            target_ch = args.get("channel_id") or channel_id
+            return schedule_recurring_message(
+                user_id=user_id,
+                channel_id=target_ch,
+                cron_expr=args.get("cron_expr", ""),
+                message=args.get("message", ""),
+            )
+        elif name == "list_reminders":
+            return list_reminders(user_id=user_id)
+        elif name == "cancel_reminder":
+            return cancel_reminder(user_id=user_id, job_id=args.get("job_id", ""))
+    except Exception as e:
+        return json.dumps({"ok": False, "error": f"Error running {name}: {e}"})
+
+    # Stage 4: MCP tools
     if name.startswith("mcp__"):
-                return mcp_manager.call_tool(name, args)
-    
+        return mcp_manager.call_tool(name, args)
+
+    # Stages 2-3: Native Slack & RAG tools
     if name not in TOOL_REGISTRY:
-            return json.dumps({"ok": False, "error": f"Unknown tool: {name}"})
-    
+        return json.dumps({"ok": False, "error": f"Unknown tool: {name}"})
+
     try:
         return TOOL_REGISTRY[name](client, **args)
     except TypeError as e:
@@ -203,5 +362,3 @@ def execute_tool(client: WebClient, name: str, raw_args: str) -> str:
 
 def get_all_tools() -> list[dict]:
     return TOOLS_SCHEMA + mcp_manager.discovered_schemas
-
-

@@ -85,44 +85,124 @@ def execute_scheduled_job(job_id: str, user_id: str, channel_id: str, message_te
     3. Post to Slack via `_slack_client.chat_postMessage(channel=channel_id, text=...)` tagging `<@{user_id}>`.
     """
     # TODO: Implement fire-time allowlist guard and chat_postMessage call
-    raise NotImplementedError("TODO 4: Implement execute_scheduled_job")
+    if not _is_channel_allowed(channel_id):
+        print(f"[Scheduler BLOCKED] Invalid channel '{channel_id}' at fire time for job {job_id}.")
+        return
+
+    if _slack_client is None:
+        print(f"[Scheduler ERROR] Slack client not initialized when firing job {job_id}.")
+        return
+
+    try:
+        prefix = "⏰ *Reminder*" if kind == "reminder" else "🔁 *Scheduled Update*"
+        _slack_client.chat_postMessage(
+            channel=channel_id,
+            text=f"{prefix} (for <@{user_id}>): {message_text}",
+        )
+        print(f"[Scheduler] Fired {kind} job {job_id} -> channel {channel_id}")
+    except Exception as e:
+        print(f"[Scheduler ERROR] Failed posting job {job_id}: {e}")
 
 
 def set_reminder(user_id: str, channel_id: str, run_at_iso: str, message: str) -> str:
-    """
-    TODO 5 (One-Time Reminder with ZoneInfo):
-    1. Validate `_is_channel_allowed(channel_id)` and `_count_user_jobs(user_id) < MAX_JOBS_PER_USER`.
-    2. Load `tz = ZoneInfo(get_user_timezone(user_id))` and parse `run_at_iso` with `datetime.fromisoformat(...)`.
-       Attach `tz` if `dt.tzinfo is None`, otherwise convert via `dt.astimezone(tz)`.
-    3. Reject timestamps in the past (`dt <= datetime.now(tz)`).
-    4. Generate `job_id = f"rem_{uuid.uuid4().hex[:8]}"` and register `execute_scheduled_job` on `scheduler`
-       using `DateTrigger(run_date=dt)` and serializable `kwargs` (`job_id`, `user_id`, `channel_id`,
-       `message_text`, `kind="reminder"`).
-    5. Return a confirmation message containing `job_id` and formatted local run time.
-    """
-    # TODO: Implement validation, ZoneInfo parsing, and DateTrigger registration
-    raise NotImplementedError("TODO 5: Implement set_reminder")
+    # 1. Scheduling-time security & quota guards
+    if not _is_channel_allowed(channel_id):
+        return f"Error: Target channel '{channel_id}' failed allowlist validation."
+    if _count_user_jobs(user_id) >= MAX_JOBS_PER_USER:
+        return f"Error: You have reached the limit of {MAX_JOBS_PER_USER} active scheduled jobs."
+
+    # 2. Parse ISO timestamp and bind the user's local ZoneInfo timezone
+    tz_name = get_user_timezone(user_id)
+    tz = ZoneInfo(tz_name)
+    try:
+        dt = datetime.fromisoformat(run_at_iso.strip())
+        if dt.tzinfo is None:
+            # Naive timestamp (e.g. "2026-12-08T19:35:00") -> attach user's local timezone
+            dt = dt.replace(tzinfo=tz)
+        else:
+            # Offset-aware timestamp -> normalize to user's timezone
+            dt = dt.astimezone(tz)
+    except ValueError:
+        return f"Error: Invalid ISO timestamp '{run_at_iso}'. Expected format YYYY-MM-DDTHH:MM:SS."
+
+    # 3. Reject timestamps that are already in the past
+    now = datetime.now(tz)
+    if dt <= now:
+        return f"Error: Scheduled time {dt.isoformat()} is in the past (current time: {now.isoformat()})."
+
+    # 4. Register one-time DateTrigger job with plain JSON-serializable kwargs
+    job_id = f"rem_{uuid.uuid4().hex[:8]}"
+    scheduler.add_job(
+        execute_scheduled_job,
+        trigger=DateTrigger(run_date=dt),
+        id=job_id,
+        kwargs={
+            "job_id": job_id,
+            "user_id": user_id,
+            "channel_id": channel_id,
+            "message_text": message,
+            "kind": "reminder",
+        },
+        replace_existing=True,
+    )
+
+    formatted_time = dt.strftime("%Y-%m-%d %H:%M:%S %Z")
+    return f"Reminder scheduled (id=`{job_id}`) for {formatted_time} in <#{channel_id}>: \"{message}\""
 
 
 def schedule_recurring_message(user_id: str, channel_id: str, cron_expr: str, message: str) -> str:
-    """
-    TODO 6A (Recurring Cron Schedule):
-    1. Validate `_is_channel_allowed(channel_id)` and `_count_user_jobs(user_id) < MAX_JOBS_PER_USER`.
-    2. Build `trigger = CronTrigger.from_crontab(cron_expr.strip(), timezone=ZoneInfo(get_user_timezone(user_id)))`
-       (catch `ValueError` and return a clear error message if invalid).
-    3. Register `execute_scheduled_job` with `id=f"cron_{uuid.uuid4().hex[:8]}"`, `kind="recurring"`, and return
-       the `job_id` plus `job.next_run_time`.
-    """
-    # TODO: Implement CronTrigger parsing and recurring job registration
-    raise NotImplementedError("TODO 6A: Implement schedule_recurring_message")
+    # 1. Scheduling-time channel allowlist aur per-user job limit check
+    if not _is_channel_allowed(channel_id):
+        return f"Error: Target channel '{channel_id}' failed allowlist validation."
+    if _count_user_jobs(user_id) >= MAX_JOBS_PER_USER:
+        return f"Error: You have reached the limit of {MAX_JOBS_PER_USER} active scheduled jobs."
+
+    # 2. 5-field cron expression ko user ke local ZoneInfo timezone mein parse karo
+    tz_name = get_user_timezone(user_id)
+    tz = ZoneInfo(tz_name)
+    try:
+        trigger = CronTrigger.from_crontab(cron_expr.strip(), timezone=tz)
+    except ValueError as e:
+        return f"Error: Invalid 5-field cron expression '{cron_expr}': {e}"
+
+    # 3. Recurring job ko SQLite job store mein register karo (next_run_time yahin lock ho jaata hai)
+    job_id = f"cron_{uuid.uuid4().hex[:8]}"
+    job = scheduler.add_job(
+        execute_scheduled_job,
+        trigger=trigger,
+        id=job_id,
+        kwargs={
+            "job_id": job_id,
+            "user_id": user_id,
+            "channel_id": channel_id,
+            "message_text": message,
+            "kind": "recurring",
+        },
+        replace_existing=True,
+    )
+
+    next_run = (
+        job.next_run_time.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S %Z")
+        if job.next_run_time
+        else "unknown"
+    )
+    return (
+        f"Recurring schedule created (id=`{job_id}`, cron=`{cron_expr.strip()}`, tz=`{tz_name}`) "
+        f"in <#{channel_id}>. Next run: {next_run}"
+    )
 
 
 def cancel_reminder(user_id: str, job_id: str) -> str:
-    """
-    TODO 6B (Ownership-Checked Cancellation):
-    1. Look up `job = scheduler.get_job(clean_id)`. If None, return not-found message.
-    2. Verify `job.kwargs.get("user_id") == user_id` so one user cannot cancel another user's job.
-    3. Call `scheduler.remove_job(clean_id)` and confirm cancellation.
-    """
-    # TODO: Implement ownership verification and job removal
-    raise NotImplementedError("TODO 6B: Implement cancel_reminder")
+    # 1. Backticks/spaces hata kar SQLite store mein job dhundo
+    clean_id = job_id.strip().strip("`")
+    job = scheduler.get_job(clean_id)
+    if job is None:
+        return f"No active job found with id `{clean_id}`."
+
+    # 2. Ownership verify karo taaki User A, User B ka job cancel na kar sake
+    if job.kwargs.get("user_id") != user_id:
+        return f"Permission denied: Job `{clean_id}` belongs to another user."
+
+    # 3. SQLite store se job hatao
+    scheduler.remove_job(clean_id)
+    return f"Cancelled scheduled job `{clean_id}`."
