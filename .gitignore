@@ -1,6 +1,6 @@
 .venv/
 .env
-chrome_db/
+chroma_db/
 data/
 logs/
 __pycache__/
