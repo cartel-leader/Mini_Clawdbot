@@ -19,12 +19,14 @@ CASES_PATH = os.path.join(os.path.dirname(__file__), "cases.yaml")
 RECONCILE_TOLERANCE_TOKENS = 150
 
 
-def load_cases(only_id: int | None = None) -> list[dict]:
+def load_cases(only_id: int | None = None, fresh_only: bool = False) -> list[dict]:
     with open(CASES_PATH, "r", encoding="utf-8") as f:
         cases = yaml.safe_load(f) or []
     if only_id is not None:
-        cases = [c for c in cases if c["id"] == only_id]
-    return cases
+        return [c for c in cases if c["id"] == only_id]
+    if fresh_only:
+        return [c for c in cases if c.get("fresh")]
+    return [c for c in cases if not c.get("fresh")]
 
 
 def grade_case(case: dict, result: dict) -> tuple[bool, str]:
@@ -167,6 +169,7 @@ if __name__ == "__main__":
     parser.add_argument("--all-tools", action="store_true", help="Disable tool narrowing (use all 17 tools)")
     parser.add_argument("--compare", action="store_true", help="Run All Tools vs. Narrowed Tools comparison")
     parser.add_argument("--calibrate", action="store_true", help="Run differential token calibration")
+    parser.add_argument("--fresh", action="store_true", help="Run only the 3 post-tuning fresh cases separately")
     args = parser.parse_args()
 
     mcp_manager.start()
@@ -177,7 +180,7 @@ if __name__ == "__main__":
         if args.calibrate:
             run_differential_calibration()
 
-        selected_cases = load_cases(only_id=args.only)
+        selected_cases = load_cases(only_id=args.only, fresh_only=args.fresh)
         if not selected_cases:
             print("No matching eval cases found.")
             os._exit(1)
