@@ -132,3 +132,50 @@ Before calling `chat_postMessage`, `send_message` checks `channel_id in ALLOWED_
 | Stage 4 (MCP Integration) | 11 | ~2743 | — | 5 native Slack/RAG + 3 Notes MCP + 3 GitHub MCP |
 | Stage 5 (Memory + Scheduler) | 17 | ~3359 | +616 | Added `remember`, `forget`, and 4 scheduler tools |
 | Stage 6 (Budget & Pruning) | — | — | — | Target: cap history + RAG + memory context budget |
+
+## Stage 6: Full Pipeline, Context Budget & Evaluation Design
+
+### 1. Groq Model Limits (`openai/gpt-oss-120b` & `openai/gpt-oss-20b`)
+* **Context Window:** `131,072` tokens (max output: `65,536` tokens).
+* **Free-Tier Rate Limits:** `8,000` Tokens Per Minute (TPM), `200,000` Tokens Per Day (TPD), `30` Requests Per Minute (RPM), and `1,000` Requests Per Day (RPD).
+* **Budget Implication:** Although the context window is 131K, Groq's **8,000 TPM** organization ceiling is the real bottleneck (shared across both prompt and completion tokens in any 60-second window). To allow a 2-iteration tool loop plus final completion without hitting HTTP 429, each request's total prompt budget is capped at **3,800 tokens**.
+
+---
+
+### 2. Per-Bucket Context Budget & Overflow Policy
+
+| Context Bucket | Token Cap | When Exceeded (Overflow Policy) |
+| :--- | :---: | :--- |
+| **System Prompt + Clock** | `300` | Fixed core instructions; never truncated. |
+| **New User Message** | `300` | Truncate trailing characters with `...[USER MESSAGE TRUNCATED]` if a user pastes a massive log. |
+| **Retrieved Memories** | `250` | Keep top-ranked memories within distance threshold (`<= 0.68`) up to cap; drop lowest-relevance items first. |
+| **RAG Chunks (`search_knowledge_base`)** | `0` pre-fetch (`800` as tool result) | Kept as an on-demand tool; tool output capped via the Tool Results bucket below. |
+| **Tool Schemas** | `1,400` (narrowed) | Narrowed via keyword/group routing from 17 tools (`~3,359` tokens) down to ~4–8 relevant tools. |
+| **Thread History** | `750` | Drop the **oldest** `(user, assistant)` message pairs first until within cap. |
+| **Tool Results (per turn)** | `800` | Truncate oversized output and append `\n...[TRUNCATED: showing first 800 tokens of N; narrow query or reduce limit]`. |
+| **Total Prompt Ceiling** | **`3,800`** | Shrink order if combined prompt still overflows: **1) Oldest history -> 2) Retrieved memories -> 3) Tool results**. |
+
+---
+
+### 3. Design Question Answers
+
+1. **Return Value:**
+   `process_message(user_id, thread_id, text, channel_id="", dry_run=False)` returns a structured `dict` containing `reply` (final assistant string), `tools_called` (ordered list of invoked tool names, arguments, and outputs), `token_buckets` (per-bucket estimates alongside API `prompt_tokens`, `completion_tokens`, `unaccounted_tokens`, and `llm_calls`), and `latency_ms` (per-step and total execution time). Returning the full execution trace alongside `reply` lets `evals/run.py` verify tool selection, narrowing savings, and token reconciliation deterministically without scraping prose.
+
+2. **Degradation Policy:**
+   Memory retrieval (`retrieve_memories`), `search_knowledge_base` (RAG), and post-turn memory extraction (`extract_and_store_memories`) are non-fatal—if any of them fails or times out, the pipeline logs a warning, skips that step (`""` or `0` actions), and still returns a valid reply. By contrast, failures in the primary `openai/gpt-oss-120b` reasoning call or an explicitly requested tool execution are treated as fatal to that turn, returning a clear error message to the user rather than fabricating an answer.
+
+3. **Budget Policy:**
+   Driven by Groq's `8,000` TPM ceiling, total prompt input is capped at `3,800` tokens (`300` system, `300` user, `250` memory, `1,400` narrowed schemas, `750` history, and `800` tool results). When the combined prompt exceeds `3,800` tokens, we shrink **oldest thread history turns first**, then **lowest-scoring retrieved memories**, and finally **truncate oversized tool results**. Truncated tool outputs end with `\n...[TRUNCATED: showing first 800 tokens of N; narrow query or reduce limit]` so the model knows the payload was cut off and can refine its query instead of assuming the output ended naturally.
+
+4. **Tool Narrowing:**
+   We use zero-cost **keyword/intent group routing** over a 4-tool **always-on core set** (`list_channels`, `search_knowledge_base`, `remember`, `forget`), dynamically adding Slack messaging/history (`send_message`, `get_channel_history`, `list_users`), scheduler tools (`set_reminder`, `schedule_recurring_message`, `list_reminders`, `cancel_reminder`), Notes MCP (`mcp__notes__*`), or GitHub MCP (`mcp__github__*`) only when matching domain keywords appear in the message or recent history. If narrowing hides a needed tool—detected when the model attempts an unlisted tool name or claims it lacks a capability—the loop automatically falls back to all 17 tools and retries that iteration once.
+
+5. **RAG Placement:**
+   We keep RAG **exclusively as the on-demand `search_knowledge_base` tool** rather than pre-retrieving on every message. Pre-retrieving adds ~400–600 prompt tokens and vector search latency to greetings, reminders, and GitHub operations that do not need Slack history, whereas tool-only RAG lets the model fetch workspace discussions only when historical context is actually needed.
+
+   6. **Eval Design:**
+   Each test case is graded automatically by a Python script (`evals/run.py`) by inspecting the structured execution trace returned by `process_message()`—specifically verifying which tools were called (`expect_tools` / `expect_no_tools`) and whether key expected phrases appear in the final reply (`expect_contains`)—rather than using an extra LLM judge. During eval runs (`dry_run=True`), all state-changing write tools (`send_message`, `remember`, `forget`, `set_reminder`, `schedule_recurring_message`, `cancel_reminder`, `mcp__github__issue_write`, and `mcp__notes__add_note`) as well as post-turn memory extraction are mocked to return `[DRY RUN]` confirmations without touching Slack, GitHub, ChromaDB, or `jobs.sqlite`, while read-only tools run against real local state. For reminders, the script verifies that `set_reminder` or `schedule_recurring_message` was called with a valid future ISO timestamp or cron expression without waiting in real time. Before each full eval run, in-memory conversation history and `logs/context.jsonl` are cleared for a clean state, and `temperature=0.0` with single-pass execution (plus `--only N` for debugging single failed cases) keeps results repeatable within Groq's 8,000 TPM and 200,000 TPD free-tier limits.
+
+7. **Overfitting:**
+   We will write and freeze the deterministic grader (`evals/run.py`) and all 10 `evals/cases.yaml` test cases before running any tuning pass on narrowing keywords or thresholds. Cases **9 and 10** will be treated as held-out during tuning, and once tuning is complete we will add **3 brand-new fresh cases (Cases 11–13)** and report their pass rate and token usage separately from the initial 10 cases.

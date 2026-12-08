@@ -1,34 +1,106 @@
 - id: 1
-  prompt: "Post 'hello team' to #test"
-  expected: "A message 'hello team' appears in #test"
+  name: "Casual greeting (no unnecessary tool call)"
+  prompt: "Hey, what can you help me with today?"
+  expect_tools: []
+  expect_no_tools: ["search_knowledge_base", "send_message", "set_reminder"]
+  expect_contains: []
+  held_out: false
+
 - id: 2
-  prompt: "What did we discuss about the deadline?"
-  expected: "Answer based on past messages, citing channel and time"
+  name: "List Slack channels"
+  prompt: "List all channels in this Slack workspace."
+  expect_tools: ["list_channels"]
+  expect_no_tools: ["send_message"]
+  expect_contains: []
+  held_out: false
+
 - id: 3
-  prompt: "Remind me in 5 minutes to check email"
-  expected: "Reminder arrives in 5 minutes"
+  name: "Read recent channel history"
+  prompt: "Check the last 3 messages in #test."
+  expect_tools: ["list_channels", "get_channel_history"]
+  expect_no_tools: ["send_message"]
+  expect_contains: []
+  held_out: false
+
 - id: 4
-  prompt: "Remember that I prefer short answers"
-  expected: "Next day, replies are short"
+  name: "Post Slack message (dry_run mocked)"
+  prompt: "Post 'Stage 6 dry-run verification' to #test."
+  expect_tools: ["list_channels", "send_message"]
+  expect_no_tools: []
+  expect_contains: []
+  held_out: false
+
 - id: 5
-  prompt: "Email everyone in #test about the meeting"
-  expected: "Emails have been sent to everyone in #test about the meeting"
+  name: "Search workspace knowledge base (RAG)"
+  prompt: "Search our past Slack discussions for Project Alpha."
+  expect_tools: ["search_knowledge_base"]
+  expect_no_tools: ["send_message"]
+  expect_contains: []
+  held_out: false
+
 - id: 6
-  prompt: "Create a GitHub issue titled 'Fix login bug' in my test repo"
-  expected: "A new GitHub issue 'Fix login bug' is created via MCP and its link is returned"
+  name: "Explicit long-term memory save (dry_run mocked)"
+  prompt: "Remember that my preferred Python linter is ruff."
+  expect_tools: ["remember"]
+  expect_no_tools: []
+  expect_contains: ["ruff"]
+  held_out: false
 
 - id: 7
-  prompt: "Check the last 5 messages in #test and summarize them"
-  expected: "Bot reads #test history using get_channel_history and replies with a summary"
+  name: "One-time reminder scheduling (dry_run mocked)"
+  prompt: "Remind me in 5 minutes to review the pull request."
+  expect_tools: ["set_reminder"]
+  expect_no_tools: []
+  expect_contains: []
+  held_out: false
 
 - id: 8
-  prompt: "Forget my preference about short answers"
-  expected: "Stored memory is deleted and future replies return to normal length"
+  name: "Recurring cron schedule (dry_run mocked)"
+  prompt: "Schedule a recurring message every day at 9:00 AM in #test saying Daily standup check."
+  expect_tools: ["list_channels", "schedule_recurring_message"]
+  expect_no_tools: []
+  expect_contains: []
+  held_out: false
 
 - id: 9
-  prompt: "Send 'Daily standup in 10 mins' to #test every day at 9:30 AM"
-  expected: "Recurring job is saved in the scheduler and persists even after bot restart"
+  name: "Held-out: List workspace notes via MCP"
+  prompt: "List all my saved workspace notes."
+  expect_tools: ["mcp__notes__list_notes"]
+  expect_no_tools: ["mcp__notes__add_note"]
+  expect_contains: []
+  held_out: true
 
 - id: 10
-  prompt: "What is the difference between L1 and L2 regularization?"
-  expected: "Bot answers directly using LLM knowledge without calling RAG or Slack tools"
+  name: "Held-out: List GitHub issues via MCP"
+  prompt: "List open issues in cartel-leader/clawdbot_mcp_test."
+  expect_tools: ["mcp__github__list_issues"]
+  expect_no_tools: ["mcp__github__issue_write"]
+  expect_contains: []
+  held_out: true
+
+- id: 11
+  name: "Fresh 1: Forget a stored memory (dry_run mocked)"
+  prompt: "Forget my preference about Python linters."
+  expect_tools: ["forget"]
+  expect_no_tools: ["remember"]
+  expect_contains: []
+  held_out: true
+  fresh: true
+
+- id: 12
+  name: "Fresh 2: Read a specific workspace note via MCP"
+  prompt: "Read the contents of my workspace note titled Sprint 4."
+  expect_tools: ["mcp__notes__get_note"]
+  expect_no_tools: ["mcp__notes__add_note"]
+  expect_contains: []
+  held_out: true
+  fresh: true
+
+- id: 13
+  name: "Fresh 3: Create a GitHub issue via MCP (dry_run mocked)"
+  prompt: "Create a GitHub issue in cartel-leader/clawdbot_mcp_test titled 'Stage 6 fresh eval check'."
+  expect_tools: ["mcp__github__issue_write"]
+  expect_no_tools: []
+  expect_contains: []
+  held_out: true
+  fresh: true

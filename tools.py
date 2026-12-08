@@ -1,4 +1,9 @@
 import json
+import re
+import math
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from apscheduler.triggers.cron import CronTrigger
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 from indexer import collection
@@ -9,6 +14,8 @@ from scheduler import (
     schedule_recurring_message,
     list_reminders,
     cancel_reminder,
+    _is_channel_allowed,
+    get_user_timezone,
 )
 
 TOOLS_SCHEMA = [
@@ -204,8 +211,72 @@ TOOLS_SCHEMA = [
     },
 ]
 
-ALLOWED_CHANNELS = {"C0CPP0Y5EER"}  # Add other test channel IDs here if needed
-DISTANCE_THRESHOLD = 0.73  # Tune after running test_retrieval.py
+ALLOWED_CHANNELS = {"C0CPP0Y5EER"}
+DISTANCE_THRESHOLD = 0.73
+TOOL_RESULT_TOKEN_CAP = 800
+
+# Stage 6: Tool narrowing groups (4 always-on core tools + keyword-triggered domain sets)
+ALWAYS_ON_TOOLS = {
+    "list_channels",
+    "search_knowledge_base",
+    "remember",
+    "forget",
+}
+
+TOOL_DOMAIN_GROUPS = {
+    "slack_ops": {
+        "tools": {"send_message", "get_channel_history", "list_users"},
+        "keywords": {
+            "send", "post", "message", "messages", "channel", "history",
+            "recent", "read", "check", "user", "users", "member", "who", "#",
+        },
+    },
+    "scheduler": {
+        "tools": {
+            "set_reminder",
+            "schedule_recurring_message",
+            "list_reminders",
+            "cancel_reminder",
+        },
+        "keywords": {
+            "remind", "reminder", "reminders", "schedule", "recurring", "cron",
+            "every", "daily", "weekly", "minute", "minutes", "hour", "hours",
+            "tomorrow", "cancel", "alarm", "timer",
+        },
+    },
+    "notes": {
+        "tools": {
+            "mcp__notes__add_note",
+            "mcp__notes__get_note",
+            "mcp__notes__list_notes",
+        },
+        "keywords": {"note", "notes", "jot", "memo", "scratchpad"},
+    },
+    "github": {
+        "tools": {
+            "mcp__github__issue_read",
+            "mcp__github__issue_write",
+            "mcp__github__list_issues",
+        },
+        "keywords": {
+            "github", "issue", "issues", "repo", "repository", "bug",
+            "pr", "pull", "commit", "cartel-leader",
+        },
+    },
+}
+
+
+def truncate_tool_output(raw_output: str, max_tokens: int = TOOL_RESULT_TOKEN_CAP) -> str:
+    """Enforce per-tool output budget with an explicit truncation notice for the LLM."""
+    approx_tokens = math.ceil(len(raw_output) / 4)
+    if approx_tokens <= max_tokens:
+        return raw_output
+    max_chars = max_tokens * 4
+    clipped = raw_output[:max_chars]
+    return (
+        f"{clipped}\n...[TRUNCATED: showing first {max_tokens} tokens of ~{approx_tokens}; "
+        f"narrow query or reduce limit]"
+    )
 
 
 def send_message(client: WebClient, channel_id: str, text: str) -> str:
@@ -291,7 +362,6 @@ def search_knowledge_base(client: WebClient, query: str, k: int = 4) -> str:
         return json.dumps({"ok": False, "error": str(e)})
 
 
-# Must sit AFTER all tool functions are defined
 TOOL_REGISTRY = {
     "send_message": send_message,
     "get_channel_history": get_channel_history,
@@ -301,64 +371,158 @@ TOOL_REGISTRY = {
 }
 
 
+def get_all_tools() -> list[dict]:
+    return TOOLS_SCHEMA + mcp_manager.discovered_schemas
+
+
+def select_tools(user_text: str, history: list[dict] | None = None) -> list[dict]:
+    """Return always-on core tools plus domain groups matching whole keywords in user_text or recent turns."""
+    recent_context = user_text.lower()
+    if history:
+        recent_context += " " + " ".join(
+            m.get("content", "").lower() for m in history[-2:] if isinstance(m.get("content"), str)
+        )
+
+    selected_names = set(ALWAYS_ON_TOOLS)
+    for group in TOOL_DOMAIN_GROUPS.values():
+        for kw in group["keywords"]:
+            if kw == "#":
+                matched = "#" in recent_context
+            else:
+                matched = bool(re.search(rf"\b{re.escape(kw)}\b", recent_context))
+            if matched:
+                selected_names.update(group["tools"])
+                break
+
+    all_tools = get_all_tools()
+    narrowed = [t for t in all_tools if t["function"]["name"] in selected_names]
+    return narrowed or all_tools
+
+
 def execute_tool(
-    client: WebClient,
+    client: WebClient | None,
     name: str,
     raw_args: str,
     user_id: str = "default_user",
     channel_id: str = "",
+    dry_run: bool = False,
 ) -> str:
     try:
         args = json.loads(raw_args) if raw_args else {}
     except json.JSONDecodeError as e:
         return json.dumps({"ok": False, "error": f"Malformed JSON arguments: {e}"})
 
+    # Stage 6: Dry-run isolation for all state-mutating write tools
+    if dry_run:
+        if name == "send_message":
+            ch = args.get("channel_id", "")
+            if ch not in ALLOWED_CHANNELS:
+                return json.dumps({"ok": False, "error": f"Blocked: {ch} is not in ALLOWED_CHANNELS."})
+            return json.dumps({
+                "ok": True,
+                "dry_run": True,
+                "note": f"[DRY RUN] Would post message to {ch}: {args.get('text', '')}",
+            })
+        elif name == "remember":
+            return json.dumps({
+                "ok": True,
+                "dry_run": True,
+                "saved": True,
+                "category": args.get("category", "preference"),
+                "fact": args.get("fact", ""),
+            })
+        elif name == "forget":
+            return json.dumps({
+                "ok": True,
+                "dry_run": True,
+                "deleted": True,
+                "query": args.get("query", ""),
+            })
+        elif name == "set_reminder":
+            target_ch = args.get("channel_id") or channel_id
+            if not _is_channel_allowed(target_ch):
+                return f"Error: Target channel '{target_ch}' failed allowlist validation."
+            try:
+                tz = ZoneInfo(get_user_timezone(user_id))
+                dt = datetime.fromisoformat(args.get("run_at_iso", "").strip())
+                dt = dt.replace(tzinfo=tz) if dt.tzinfo is None else dt.astimezone(tz)
+                if dt <= datetime.now(tz):
+                    return f"Error: Scheduled time {dt.isoformat()} is in the past."
+            except ValueError:
+                return f"Error: Invalid ISO timestamp '{args.get('run_at_iso', '')}'."
+            return f"[DRY RUN] Would schedule reminder (id=`rem_dryrun01`) for {dt.isoformat()} in <#{target_ch}>: \"{args.get('message', '')}\""
+        elif name == "schedule_recurring_message":
+            target_ch = args.get("channel_id") or channel_id
+            if not _is_channel_allowed(target_ch):
+                return f"Error: Target channel '{target_ch}' failed allowlist validation."
+            try:
+                tz = ZoneInfo(get_user_timezone(user_id))
+                CronTrigger.from_crontab(args.get("cron_expr", "").strip(), timezone=tz)
+            except ValueError as e:
+                return f"Error: Invalid 5-field cron expression: {e}"
+            return f"[DRY RUN] Would schedule recurring message (id=`cron_dryrun01`, cron=`{args.get('cron_expr', '')}`) in <#{target_ch}>."
+        elif name == "cancel_reminder":
+            return f"[DRY RUN] Would cancel scheduled job `{args.get('job_id', '')}`."
+        elif name == "mcp__github__issue_write":
+            return json.dumps({
+                "ok": True,
+                "dry_run": True,
+                "note": f"[DRY RUN] Would write GitHub issue in {args.get('owner')}/{args.get('repo')}: {args.get('title')}",
+            })
+        elif name == "mcp__notes__add_note":
+            return json.dumps({
+                "ok": True,
+                "dry_run": True,
+                "note": f"[DRY RUN] Would add workspace note: {args.get('title', '')}",
+            })
+
     # Stage 5: User-scoped long-term memory & scheduling tools
     try:
         if name == "remember":
-            return remember(
+            out = remember(
                 user_id=user_id,
                 fact=args.get("fact", ""),
                 category=args.get("category", "preference"),
             )
+            return truncate_tool_output(out)
         elif name == "forget":
-            return forget(user_id=user_id, query=args.get("query", ""))
+            return truncate_tool_output(forget(user_id=user_id, query=args.get("query", "")))
         elif name == "set_reminder":
             target_ch = args.get("channel_id") or channel_id
-            return set_reminder(
-                user_id=user_id,
-                channel_id=target_ch,
-                run_at_iso=args.get("run_at_iso", ""),
-                message=args.get("message", ""),
+            return truncate_tool_output(
+                set_reminder(
+                    user_id=user_id,
+                    channel_id=target_ch,
+                    run_at_iso=args.get("run_at_iso", ""),
+                    message=args.get("message", ""),
+                )
             )
         elif name == "schedule_recurring_message":
             target_ch = args.get("channel_id") or channel_id
-            return schedule_recurring_message(
-                user_id=user_id,
-                channel_id=target_ch,
-                cron_expr=args.get("cron_expr", ""),
-                message=args.get("message", ""),
+            return truncate_tool_output(
+                schedule_recurring_message(
+                    user_id=user_id,
+                    channel_id=target_ch,
+                    cron_expr=args.get("cron_expr", ""),
+                    message=args.get("message", ""),
+                )
             )
         elif name == "list_reminders":
-            return list_reminders(user_id=user_id)
+            return truncate_tool_output(list_reminders(user_id=user_id))
         elif name == "cancel_reminder":
-            return cancel_reminder(user_id=user_id, job_id=args.get("job_id", ""))
+            return truncate_tool_output(cancel_reminder(user_id=user_id, job_id=args.get("job_id", "")))
     except Exception as e:
         return json.dumps({"ok": False, "error": f"Error running {name}: {e}"})
 
     # Stage 4: MCP tools
     if name.startswith("mcp__"):
-        return mcp_manager.call_tool(name, args)
+        return truncate_tool_output(mcp_manager.call_tool(name, args))
 
     # Stages 2-3: Native Slack & RAG tools
     if name not in TOOL_REGISTRY:
         return json.dumps({"ok": False, "error": f"Unknown tool: {name}"})
 
     try:
-        return TOOL_REGISTRY[name](client, **args)
+        return truncate_tool_output(TOOL_REGISTRY[name](client, **args))
     except TypeError as e:
         return json.dumps({"ok": False, "error": f"Invalid arguments for {name}: {e}"})
-
-
-def get_all_tools() -> list[dict]:
-    return TOOLS_SCHEMA + mcp_manager.discovered_schemas
