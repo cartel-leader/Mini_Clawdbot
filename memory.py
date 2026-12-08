@@ -94,30 +94,29 @@ def retrieve_memories(
     """
 
     col = collection or get_memory_collection()
-    # TODO: Implement user-scoped retrieval + threshold filtering
     existing = _get_all_user_memories(user_id, col)
     if not query.strip() or not existing:
         print(f"[Memory Read] User={user_id} | 0/0 memories passed threshold ({threshold}).")
         return ""
     ### we are searching from chroma db
     res = col.query(
-        query_texts = [query],
-        n_results = min(k,len(existing)),
-        where = {"user_id" : user_id},
-        include = ["documents","metadatas","distances"],
+        query_texts=[query],
+        n_results=min(k, len(existing)),
+        where={"user_id": user_id},
+        include=["documents", "metadatas", "distances"],
     )
-    
-    docs = res.get("documents",[[]])[0]
-    metas = res.get("metadatas",[[]])[0]
-    dists = res.get("distances",[[]])[0]
+
+    docs = res.get("documents", [[]])[0]
+    metas = res.get("metadatas", [[]])[0]
+    dists = res.get("distances", [[]])[0]
 
     kept_lines = []
     for doc, meta, dist in zip(docs, metas, dists):
         if dist <= threshold:
-            category = (meta or {}).get("category","general")
-            kept_lines.append(f"-[{category}] {doc} (dist={dist:.3f})")
+            category = (meta or {}).get("category", "general")
+            kept_lines.append(f"- [{category}] {doc} (dist={dist:.3f})")
 
-    print("[Memory Read] User = {user_id} | {len(kept_lines)}/{len(docs)} memories passed threshold {threshold}.")
+    print(f"[Memory Read] User={user_id} | {len(kept_lines)}/{len(docs)} memories passed threshold ({threshold}).")
 
     if not kept_lines:
         return ""
@@ -139,8 +138,42 @@ def forget(user_id: str, query: str, collection=None) -> str:
     6. Return a confirmation string listing the exact deleted fact texts.
     """
     col = collection or get_memory_collection()
-    # TODO: Implement semantic + keyword match, col.delete, and col.get verification
-    raise NotImplementedError("TODO 2: Implement forget")
+    existing = _get_all_user_memories(user_id, col)
+    if not existing:
+        return "You have no saved memories to forget."
+
+    to_delete_ids = []
+    deleted_texts = []
+
+    clean_query = query.strip()
+    if clean_query:
+        res = col.query(  # this is used for semantic search(w embeddings)
+            query_texts=[clean_query],
+            n_results=min(5, len(existing)),
+            where={"user_id": user_id},
+            include=["documents", "distances"],
+        )
+        for doc_id, doc, dist in zip(res["ids"][0], res["documents"][0], res["distances"][0]):
+            if dist <= FORGET_DISTANCE_THRESHOLD and doc_id not in to_delete_ids:
+                to_delete_ids.append(doc_id)
+                deleted_texts.append(doc)
+
+        q_lower = clean_query.lower()  # same substring (keyword search)
+        for item in existing:
+            if q_lower in item["fact"].lower() and item["id"] not in to_delete_ids:
+                to_delete_ids.append(item["id"])
+                deleted_texts.append(item["fact"])
+
+    if not to_delete_ids:
+        return f"No stored memories matched '{query}'."
+
+    col.delete(ids=to_delete_ids)
+    remaining = col.get(ids=to_delete_ids).get("ids", [])
+    if remaining:
+        return f"Warning: Failed to verify deletion for IDs: {remaining}"
+
+    formatted = "\n".join(f"- {t}" for t in deleted_texts)
+    return f"Deleted and verified removal of {len(deleted_texts)} memory item(s):\n{formatted}"
 
 
 def extract_and_store_memories(user_id: str, user_message: str, collection=None) -> dict:
@@ -159,5 +192,84 @@ def extract_and_store_memories(user_id: str, user_message: str, collection=None)
     5. Return `{"llm_calls": 1, "tokens": usage_tokens, "actions": applied}`.
     """
     col = collection or get_memory_collection()
-    # TODO: Implement LLM extraction, JSON validation, and add/update/delete reconciliation
-    raise NotImplementedError("TODO 3: Implement extract_and_store_memories")
+
+    cleaned = user_message.strip()
+    if len(cleaned) < 8 or cleaned.lower().rstrip(".!?") in _TRIVIAL_MESSAGES:
+        return {"llm_calls": 0, "tokens": 0, "actions": [], "skipped": "trivial_message"}
+
+    existing = _get_all_user_memories(user_id, col)
+    existing_json = json.dumps(
+        [{"id": m["id"], "fact": m["fact"], "category": m["category"]} for m in existing],
+        ensure_ascii=False,
+    )
+    system_prompt = (
+        "You are a strict memory extraction engine. Extract ONLY durable user facts worth remembering "
+        "across future conversations: explicit preferences, ongoing project defaults (e.g., default repo), "
+        "or standing commitments.\n"
+        "DO NOT extract greetings, transient status ('brb', 'one sec'), one-off questions, or general world knowledge.\n"
+        "Compare against EXISTING_MEMORIES for this user:\n"
+        "- If a new fact contradicts or updates an existing memory, emit op='update' with its target_id.\n"
+        "- If the user revokes/cancels an existing memory, emit op='delete' with its target_id.\n"
+        "- If it is already covered by an existing memory, emit nothing.\n"
+        "- Otherwise emit op='add'.\n"
+        "Return ONLY valid JSON matching this schema:\n"
+        '{"actions": [{"op": "add|update|delete", "target_id": "optional_existing_id", '
+        '"fact": "concise self-contained fact", "category": "preference|decision|commitment"}]}'
+    )
+    user_payload = f"EXISTING_MEMORIES:\n{existing_json}\n\nUSER_MESSAGE:\n{cleaned}"
+    usage_tokens = 0
+    try:
+        resp = _groq_client.chat.completions.create(
+            model=EXTRACTION_MODEL,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_payload},  # we gave existing memories of user to groq and cleaned message means newly message posted by user on slack
+            ],
+            temperature=0.0,
+            response_format={"type": "json_object"},
+        )
+        usage_tokens = getattr(resp.usage, "total_tokens", 0)
+        raw = resp.choices[0].message.content or "{}"
+        parsed = json.loads(raw)
+        actions = parsed.get("actions", [])
+        if not isinstance(actions, list):
+            actions = []
+    except Exception as e:
+        print(f"[Memory Write] Extraction failed or returned invalid JSON: {e}")
+        return {"llm_calls": 1, "tokens": usage_tokens, "actions": [], "error": str(e)}
+
+    valid_ids = {m["id"] for m in existing}  # they are ChromaDB memory record IDs (mem_a1b2c3d4e5), not Slack user IDs (U0123...).
+    now = datetime.now(timezone.utc).isoformat()
+    applied = []
+
+    for act in actions:
+        if not isinstance(act, dict):
+            continue
+        op = str(act.get("op", "")).strip()
+        fact = str(act.get("fact", "")).strip()
+        category = str(act.get("category", "preference")).strip() or "preference"
+        target_id = str(act.get("target_id", "")).strip()
+
+        if op == "add" and fact:
+            mem_id = f"mem_{uuid.uuid4().hex[:10]}"  # generates a random unique id
+            col.add(
+                ids=[mem_id],
+                documents=[fact],
+                metadatas=[{"user_id": user_id, "category": category, "updated_at": now}],
+            )
+            applied.append({"op": "add", "id": mem_id, "fact": fact, "category": category})
+
+        elif op == "update" and target_id in valid_ids and fact:
+            col.update(
+                ids=[target_id],
+                documents=[fact],
+                metadatas=[{"user_id": user_id, "category": category, "updated_at": now}],
+            )
+            applied.append({"op": "update", "id": target_id, "fact": fact, "category": category})
+
+        elif op == "delete" and target_id in valid_ids:
+            col.delete(ids=[target_id])
+            applied.append({"op": "delete", "id": target_id})
+
+    print(f"[Memory Write] User={user_id} | Applied {len(applied)} action(s) ({usage_tokens} tokens).")
+    return {"llm_calls": 1, "tokens": usage_tokens, "actions": applied}
