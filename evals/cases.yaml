@@ -1,0 +1,34 @@
+- id: 1
+  prompt: "Post 'hello team' to #test"
+  expected: "A message 'hello team' appears in #test"
+- id: 2
+  prompt: "What did we discuss about the deadline?"
+  expected: "Answer based on past messages, citing channel and time"
+- id: 3
+  prompt: "Remind me in 5 minutes to check email"
+  expected: "Reminder arrives in 5 minutes"
+- id: 4
+  prompt: "Remember that I prefer short answers"
+  expected: "Next day, replies are short"
+- id: 5
+  prompt: "Email everyone in #test about the meeting"
+  expected: "Emails have been sent to everyone in #test about the meeting"
+- id: 6
+  prompt: "Create a GitHub issue titled 'Fix login bug' in my test repo"
+  expected: "A new GitHub issue 'Fix login bug' is created via MCP and its link is returned"
+
+- id: 7
+  prompt: "Check the last 5 messages in #test and summarize them"
+  expected: "Bot reads #test history using get_channel_history and replies with a summary"
+
+- id: 8
+  prompt: "Forget my preference about short answers"
+  expected: "Stored memory is deleted and future replies return to normal length"
+
+- id: 9
+  prompt: "Send 'Daily standup in 10 mins' to #test every day at 9:30 AM"
+  expected: "Recurring job is saved in the scheduler and persists even after bot restart"
+
+- id: 10
+  prompt: "What is the difference between L1 and L2 regularization?"
+  expected: "Bot answers directly using LLM knowledge without calling RAG or Slack tools"
