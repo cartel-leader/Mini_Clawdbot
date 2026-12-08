@@ -1,2 +1,6 @@
 .venv/
 .env
+chrome_db/
+data/
+logs/
+__pycache__/
