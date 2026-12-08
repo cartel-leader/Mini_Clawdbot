@@ -123,3 +123,12 @@ Before calling `chat_postMessage`, `send_message` checks `channel_id in ALLOWED_
 
 2. **Persistence and safety**
    APScheduler 3.x persists jobs in SQLite (`sqlite:///data/jobs.sqlite`) using only JSON-serializable primitives (`job_id`, `user_id`, `channel_id`, `message_text`), resolving the global Slack `WebClient` inside a top-level function at execution time rather than pickling live clients or closures. Jobs missed while the bot was offline use `misfire_grace_time=60` (firing once if recent or dropping if stale), channel allowlist validation runs at both scheduling and firing time, and each `user_id` is capped at 10 active jobs.
+
+  
+ ## Context Budget & Schema Token Growth
+
+| Stage | Active Tools | Schema Tokens (approx) | Delta | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| Stage 4 (MCP Integration) | 11 | ~2743 | — | 5 native Slack/RAG + 3 Notes MCP + 3 GitHub MCP |
+| Stage 5 (Memory + Scheduler) | 17 | ~3359 | +616 | Added `remember`, `forget`, and 4 scheduler tools |
+| Stage 6 (Budget & Pruning) | — | — | — | Target: cap history + RAG + memory context budget |

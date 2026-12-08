@@ -8,7 +8,7 @@ from groq import Groq
 CHROMA_PATH = "./chroma_db"
 MEMORY_COLLECTION_NAME = "user_memories"
 EXTRACTION_MODEL = "openai/gpt-oss-20b"
-READ_DISTANCE_THRESHOLD = 0.55
+READ_DISTANCE_THRESHOLD = 0.68
 FORGET_DISTANCE_THRESHOLD = 0.60
 
 _TRIVIAL_MESSAGES = {
@@ -116,7 +116,11 @@ def retrieve_memories(
             category = (meta or {}).get("category", "general")
             kept_lines.append(f"- [{category}] {doc} (dist={dist:.3f})")
 
-    print(f"[Memory Read] User={user_id} | {len(kept_lines)}/{len(docs)} memories passed threshold ({threshold}).")
+    raw_dists = [round(d, 3) for d in dists]
+    print(
+        f"[Memory Read] User={user_id} | {len(kept_lines)}/{len(docs)} memories passed threshold ({threshold}) "
+        f"| dists={raw_dists}."
+    )
 
     if not kept_lines:
         return ""
