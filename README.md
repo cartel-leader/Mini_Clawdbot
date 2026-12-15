@@ -282,3 +282,11 @@ python evals/run.py --fresh
 # Run the Memory ON vs. OFF + Prompt-Injection ablation (Ablation 3)
 python evals/ablate.py
 ```
+
+## Local SLM Routing (`AgentTune v2` + 5 Runtime Guardrails)
+
+- **Fine-Tuning & Ablation Pipeline:** https://github.com/cartel-leader/agenttune
+- **Quantized Router Model (`FunctionGemma-270M Q8_0` GGUF):** https://huggingface.co/smehtagarv/agenttune-functiongemma-270m-v2
+- **Audited English/Hinglish Dataset:** https://huggingface.co/datasets/smehtagarv/agenttune-slack-tool-calling
+
+Incoming Slack mentions first route through `local_router.py` (`agenttune-v2` via Ollama on Apple M2 Metal at **~50.7 ms**, `$0` API cost) validated by 5 deterministic guardrails (tool whitelist, JSONSchema validation, ISO/cron syntax checks, cached Slack `channel_id` grounding, and single-call delimiter integrity), falling back automatically to the Groq cloud pipeline for multi-step lookups or complex reasoning.
