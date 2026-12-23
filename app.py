@@ -1,7 +1,6 @@
 from dotenv import load_dotenv
 load_dotenv(".env", override=True)
 
-import inspect
 import json
 import os
 import re
@@ -11,13 +10,12 @@ from datetime import datetime
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
-import tools as tools_mod
 from indexer import start_background_indexer
 from local_router import route_message
 from mcp_manager import mcp_manager
 from pipeline import process_message
 from scheduler import init_scheduler
-from tools import get_all_tools
+from tools import execute_tool, get_all_tools
 
 app = App(token=os.environ["SLACK_BOT_TOKEN"])
 
@@ -48,36 +46,38 @@ def _get_workspace_channel_ids(client, current_channel_id: str = "") -> set[str]
         return {current_channel_id} if current_channel_id.startswith("C") else None
 
 
+class LocalToolRefused(Exception):
+    """The tool reported a failure without acting, so the cloud pipeline can safely retry."""
+
+
 def _execute_local_tool(tool_name: str, tool_args: dict, *, client, user_id: str, channel_id: str) -> str:
-    """Dispatches a guardrail-verified local tool call through tools.py."""
-    dispatcher = (
-        getattr(tools_mod, "execute_tool", None)
-        or getattr(tools_mod, "run_tool", None)
-        or getattr(tools_mod, "call_tool", None)
+    """Runs a guardrail-verified local tool call through tools.py and returns the Slack reply.
+
+    Raises LocalToolRefused if the tool reports a failure.
+    """
+    # execute_tool expects the arguments as a JSON string, the same as the Groq path sends them.
+    result = execute_tool(
+        client,
+        tool_name,
+        json.dumps(tool_args, ensure_ascii=False),
+        user_id=user_id,
+        channel_id=channel_id,
     )
-    if dispatcher is None:
-        raise RuntimeError("No tool dispatcher found in tools.py")
 
-    params = inspect.signature(dispatcher).parameters
-    ctx = {
-        "slack_client": client,
-        "client": client,
-        "user_id": user_id,
-        "channel_id": channel_id,
-        "dry_run": False,
-    }
-    extra_kwargs = {k: v for k, v in ctx.items() if k in params}
-    raw_res = dispatcher(tool_name, tool_args, **extra_kwargs)
+    # Memory and reminder tools return plain sentences. Slack tools return JSON.
+    try:
+        data = json.loads(result)
+    except json.JSONDecodeError:
+        data = None
 
-    if isinstance(raw_res, str):
-        return raw_res
-    if isinstance(raw_res, dict):
-        if "reply" in raw_res:
-            return str(raw_res["reply"])
-        if "message" in raw_res:
-            return str(raw_res["message"])
-        return json.dumps(raw_res, indent=2, ensure_ascii=False)
-    return str(raw_res)
+    if isinstance(data, dict) and not data.get("ok", True):
+        raise LocalToolRefused(data.get("error", "unknown error"))
+    if result.startswith("Error"):
+        raise LocalToolRefused(result)
+
+    if tool_name == "send_message":
+        return f"Message sent to <#{tool_args['channel_id']}>."
+    return result
 
 
 @app.event("app_mention")
@@ -127,9 +127,9 @@ def handle_mention(event, say, client):
             tool_name = decision["call"]["tool"]
             tool_args = decision["call"]["args"]
 
-            # 2. Step-1 lookup (#channel -> list_channels) -> delegate multi-step follow-up to pipeline
-            if tool_name in {"list_channels", "list_users"}:
-                print("[AgentTune Local] Step-1 lookup verified; handing off to pipeline for multi-step execution.")
+            # 2. Read-only tools return raw data -> the pipeline reads it and writes the answer
+            if tool_name in {"list_channels", "list_users", "get_channel_history", "search_knowledge_base"}:
+                print("[AgentTune Local] Read-only call verified; handing off to pipeline for multi-step execution.")
                 result = groq_fallback(clean_text, now_iso)
                 say(text=result["reply"], thread_ts=thread_id)
                 return
@@ -143,13 +143,13 @@ def handle_mention(event, say, client):
                     user_id=user_id,
                     channel_id=channel_id,
                 )
-                say(text=reply_text, thread_ts=thread_id)
-                return
-            except Exception as exec_err:
+            except LocalToolRefused as exec_err:
                 print(f"[WARN] Local tool execution fallback ({exec_err}); delegating to Groq pipeline.")
-                result = groq_fallback(clean_text, now_iso)
-                say(text=result["reply"], thread_ts=thread_id)
-                return
+                reply_text = groq_fallback(clean_text, now_iso)["reply"]
+
+            # Outside the try: a failed reply must not run the tool a second time.
+            say(text=reply_text, thread_ts=thread_id)
+            return
 
         # 4. Guardrail rejected or Ollama timed out -> Groq fallback already ran
         print(f"[Groq Fallback] reason={decision['reason']} (local={decision['local_latency_ms']} ms)")

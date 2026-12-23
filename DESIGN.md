@@ -128,7 +128,7 @@ Before calling `chat_postMessage`, `send_message` checks `channel_id in ALLOWED_
    The model converts relative expressions (`"in 2 minutes"`, `"tomorrow 9am"`) into ISO-8601 timestamps or 5-field cron strings using the current localized timestamp and the user's IANA timezone (`tz` fetched from Slack `users.info`, defaulting to `Asia/Kolkata`) injected into the system prompt. Python's `zoneinfo.ZoneInfo` parses and validates the resulting schedule before registering it with APScheduler.
 
 2. **Persistence and safety**
-   APScheduler 3.x persists jobs in SQLite (`sqlite:///data/jobs.sqlite`) using only JSON-serializable primitives (`job_id`, `user_id`, `channel_id`, `message_text`), resolving the global Slack `WebClient` inside a top-level function at execution time rather than pickling live clients or closures. Jobs missed while the bot was offline use `misfire_grace_time=60` (firing once if recent or dropping if stale), channel allowlist validation runs at both scheduling and firing time, and each `user_id` is capped at 10 active jobs.
+   APScheduler 3.x persists jobs in SQLite (`sqlite:///data/jobs.sqlite`) using only JSON-serializable primitives (`job_id`, `user_id`, `channel_id`, `message_text`), resolving the global Slack `WebClient` inside a top-level function at execution time rather than pickling live clients or closures. Jobs missed while the bot was offline use `misfire_grace_time=60` (firing once if recent or dropping if stale), the channel ID format is checked at both scheduling and firing time (reminders are not limited to `ALLOWED_CHANNELS`), and each `user_id` is capped at 10 active jobs.
 
 ---
 

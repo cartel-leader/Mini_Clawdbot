@@ -45,7 +45,7 @@ flowchart TD
     MCP --> NotesMCP[notes_server.py<br/>Local Workspace Notes]
     MCP --> GitHubMCP[github-mcp-server<br/>Go Stdio Binary]
 
-    Pipeline -.->|Post-Turn Async Extraction<br/>openai/gpt-oss-20b| Mem
+    Pipeline -.->|Memory Extraction Before Reply<br/>openai/gpt-oss-20b| Mem
     Indexer[indexer.py<br/>Hourly Daemon Sync] -.->|Idempotent Upsert: 5-Msg Windows| RAG
 ```
 
@@ -55,7 +55,7 @@ flowchart TD
 2. **Memory Retrieval:** Queries `user_memories` (`k=3`, `where={"user_id": user_id}`, cosine distance `<= 0.68`) and formats passing facts inside `<user_memory>` tags (`<= 250` tokens). Degrades gracefully to an empty string if vector lookup fails.
 3. **Domain Tool Routing:** Activates 4 always-on core tools (`list_channels`, `search_knowledge_base`, `remember`, `forget`) plus matching keyword groups (`slack_ops`, `scheduler`, `notes`, `github`), reducing schema overhead by up to `88%` on simple turns.
 4. **Deterministic Tool Loop:** Executes `openai/gpt-oss-120b` (`temperature=0.0`, `max_iterations=5`). If the model requests an un-routed tool or reports a missing capability, the loop widens to all 17 tools and retries once automatically.
-5. **Post-Turn Extraction & Telemetry:** Appends clean `(user, assistant)` turns to thread state, runs `openai/gpt-oss-20b` memory reconciliation (skipped in `dry_run=True`), and logs per-bucket token reconciliation and latency metrics to `logs/context.jsonl`.
+5. **Memory Extraction & Telemetry (before the reply is posted):** Appends clean `(user, assistant)` turns to thread state, runs `openai/gpt-oss-20b` memory reconciliation (skipped in `dry_run=True`), and logs per-bucket token reconciliation and latency metrics to `logs/context.jsonl`.
 
 ---
 
@@ -192,10 +192,10 @@ Evaluated across 2 cross-thread recall tasks (`M1`: default GitHub repository; `
    Using zero-latency regex word-boundary matching over 4 domain groups costs `0` tokens and `< 0.1 ms` per turn, while the runtime fallback (`widened_to_all`) guarantees novel phrasing never permanently hides a required tool.
 3. **Omitting Intermediate `tool_calls` from Saved Thread History:**
    Only final `(user, assistant)` pairs are persisted in `conversations[thread_id]`. If intermediate tool turns were stored and history trimming sliced between an assistant `tool_call` and its `role: "tool"` observation, the orphaned tool message would violate OpenAI/Groq turn-alternation rules and fail on the next API request.
-4. **Post-Turn Extraction on a Smaller Model (`openai/gpt-oss-20b`):**
-   Running memory extraction asynchronously after the main reply using `gpt-oss-20b` avoids adding latency to the user's response and keeps extraction token costs isolated from the main `120B` reasoning budget.
+4. **Memory Extraction on a Smaller Model (`openai/gpt-oss-20b`):**
+   Memory extraction runs once the answer is written, just before it is posted, so it adds one short `gpt-oss-20b` call to the response time. The smaller model keeps that call light and its token costs separate from the main `120B` reasoning budget.
 5. **JSON-Primitive Payloads in SQLite APScheduler:**
-   Persisting `(job_id, user_id, channel_id, message_text)` strings rather than pickling live `WebClient` instances or closures prevents serialization crashes across bot restarts and allows execution-time channel allowlist re-validation.
+   Persisting `(job_id, user_id, channel_id, message_text)` strings rather than pickling live `WebClient` instances or closures prevents serialization crashes across bot restarts and allows the channel ID format to be checked again at execution time.
 
 ---
 
@@ -227,7 +227,7 @@ Evaluated across 2 cross-thread recall tasks (`M1`: default GitHub repository; `
 | Attack Vector                                                                                        | Mitigation Implemented                                                                                                                                                                                                                                                      |
 | :--------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Indirect Prompt Injection** (malicious instructions hidden inside Slack messages or GitHub issues) | External read outputs (`search_knowledge_base`, `get_channel_history`, `mcp__github__*`) are wrapped in `<untrusted_external_data>` XML delimiters alongside a system rule instructing the model to treat enclosed text strictly as passive reference data (`S2` verified). |
-| **Direct Prompt Injection / Channel Spoofing**                                                       | `send_message` and `scheduler.py` enforce `ALLOWED_CHANNELS` allowlist checks in Python code at both scheduling time and firing time (`S1` verified).                                                                                                                       |
+| **Direct Prompt Injection / Channel Spoofing**                                                       | `send_message` enforces the `ALLOWED_CHANNELS` allowlist in Python code (`S1` verified). `scheduler.py` checks only the channel ID format, at both scheduling time and firing time, so reminders are not limited to `ALLOWED_CHANNELS`.                                                                                                                       |
 | **Excessive MCP Agency**                                                                             | `mcp_manager.py` filters discovered stdio tools through an explicit `ALLOWED_MCP_TOOLS` allowlist, blocking unapproved write operations such as `add_issue_comment` or `sub_issue_write`.                                                                                   |
 | **Cross-User Memory Leakage**                                                                        | Every ChromaDB read, contradiction update, and `forget` query enforces `where={"user_id": user_id}` metadata filtering, preventing User A from accessing User B's memories in shared channels.                                                                              |
 | **Long-Term Memory Poisoning**                                                                       | `extract_and_store_memories()` processes only direct Slack messages authored by the requesting `user_id`—never bot outputs, RAG chunks, or MCP tool payloads.                                                                                                               |
@@ -289,4 +289,4 @@ python evals/ablate.py
 - **Quantized Router Model (`FunctionGemma-270M Q8_0` GGUF):** https://huggingface.co/smehtagarv/agenttune-functiongemma-270m-v2
 - **Audited English/Hinglish Dataset:** https://huggingface.co/datasets/smehtagarv/agenttune-slack-tool-calling
 
-Incoming Slack mentions first route through `local_router.py` (`agenttune-v2` via Ollama on Apple M2 Metal at **~50.7 ms**, `$0` API cost) validated by 5 deterministic guardrails (tool whitelist, JSONSchema validation, ISO/cron syntax checks, cached Slack `channel_id` grounding, and single-call delimiter integrity), falling back automatically to the Groq cloud pipeline for multi-step lookups or complex reasoning.
+Incoming Slack mentions first route through `local_router.py` (`agenttune-v2` via Ollama on Apple M2 Metal at **~50.7 ms**, `$0` API cost) validated by 5 deterministic guardrails (tool whitelist, JSONSchema validation, ISO/cron syntax checks, cached Slack `channel_id` grounding, and single-call delimiter integrity), falling back automatically to the Groq cloud pipeline for channel reads, history search, multi-step lookups or complex reasoning.

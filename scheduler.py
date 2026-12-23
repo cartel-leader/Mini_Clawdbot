@@ -54,6 +54,33 @@ def _is_channel_allowed(channel_id: str) -> bool:
     return bool(re.match(r"^[CGD][A-Z0-9]{8,}$", channel_id or ""))
 
 
+def _expand_weekdays(field: str) -> str:
+    """Rewrite standard cron weekday numbers (0 or 7 = Sunday) as names, because APScheduler counts from Monday."""
+    if field == "*" or not re.fullmatch(r"[0-9*,/-]+", field):
+        return field
+    names = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+    days = set()
+    for part in field.split(","):
+        span, _, step = part.partition("/")
+        if span == "*":
+            first, last = 0, 6
+        else:
+            first, _, last = span.partition("-")
+            first, last = int(first), int(last or (6 if step else first))
+        if first > last or last > 7:
+            raise ValueError(f"Invalid weekday '{part}'")
+        days.update(day % 7 for day in range(first, last + 1, int(step or 1)))
+    return ",".join(names[day] for day in sorted(days))
+
+
+def make_cron_trigger(cron_expr: str, tz: ZoneInfo) -> CronTrigger:
+    """Build a trigger from a 5-field cron expression that uses standard weekday numbers."""
+    fields = cron_expr.split()
+    if len(fields) == 5:
+        fields[4] = _expand_weekdays(fields[4])
+    return CronTrigger.from_crontab(" ".join(fields), timezone=tz)
+
+
 def _count_user_jobs(user_id: str) -> int:
     return sum(1 for job in scheduler.get_jobs() if job.kwargs.get("user_id") == user_id)
 
@@ -161,7 +188,7 @@ def schedule_recurring_message(user_id: str, channel_id: str, cron_expr: str, me
     tz_name = get_user_timezone(user_id)
     tz = ZoneInfo(tz_name)
     try:
-        trigger = CronTrigger.from_crontab(cron_expr.strip(), timezone=tz)
+        trigger = make_cron_trigger(cron_expr, tz)
     except ValueError as e:
         return f"Error: Invalid 5-field cron expression '{cron_expr}': {e}"
 

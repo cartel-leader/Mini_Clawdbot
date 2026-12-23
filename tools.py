@@ -3,7 +3,6 @@ import math
 import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from apscheduler.triggers.cron import CronTrigger
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 from indexer import collection
@@ -16,6 +15,7 @@ from scheduler import (
     cancel_reminder,
     _is_channel_allowed,
     get_user_timezone,
+    make_cron_trigger,
 )
 
 TOOLS_SCHEMA = [
@@ -470,7 +470,7 @@ def execute_tool(
                 return f"Error: Target channel '{target_ch}' failed allowlist validation."
             try:
                 tz = ZoneInfo(get_user_timezone(user_id))
-                CronTrigger.from_crontab(args.get("cron_expr", "").strip(), timezone=tz)
+                make_cron_trigger(args.get("cron_expr", ""), tz)
             except ValueError as e:
                 return f"Error: Invalid 5-field cron expression: {e}"
             return f"[DRY RUN] Would schedule recurring message (id=`cron_dryrun01`, cron=`{args.get('cron_expr', '')}`) in <#{target_ch}>."
